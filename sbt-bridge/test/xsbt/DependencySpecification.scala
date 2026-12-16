@@ -1,6 +1,7 @@
 package xsbt
 
 import xsbti.TestCallback.ExtractedClassDependencies
+import xsbti.api.DependencyContext.*
 
 import org.junit.Test
 import org.junit.Assert._
@@ -219,6 +220,49 @@ class DependencySpecification {
 
     assertTrue(binaryDependencies.contains("example.Api$"))
     assertEquals(Seq.empty, binaryDependencies.filter(_.contains("$anon")).toSeq)
+  }
+
+  @Test
+  def macroExpansionDependenciesAreRecordedWithMacroExpansionContext = {
+    val upstream =
+      """|package example
+         |import scala.quoted.*
+         |object Referenced { val value: Int = 1 }
+         |object PlainReferenced { val value: Int = 2 }
+         |object Arg { val value: Int = 3 }
+         |object QuotedInBody { val value: Int = 4 }
+         |object Macros {
+         |  inline def generate(inline x: Int): Int = ${ generateImpl('x) }
+         |  def generateImpl(x: Expr[Int])(using Quotes): Expr[Int] = '{ Referenced.value + $x }
+         |  inline def plain: Int = PlainReferenced.value
+         |  inline def generateFromBody: Int = ${ generateImpl('{ QuotedInBody.value }) }
+         |}""".stripMargin
+    val downstream =
+      """|package example
+         |object Usage {
+         |  val generated = Macros.generate(Arg.value)
+         |  val plain = Macros.plain
+         |  val generatedFromBody = Macros.generateFromBody
+         |}""".stripMargin
+
+    val compilerForTesting = new ScalaCompilerForUnitTesting
+    val output = compilerForTesting.compileSrcs(List(List(upstream), List(downstream)))
+    val contextsByDependency = output.analysis.binaryDependencies
+      .collect { case (_, binaryClassName, "example.Usage", _, context) => (binaryClassName, context) }
+      .groupMap(_._1)(_._2)
+      .view
+      .mapValues(_.toSet)
+      .toMap
+      .withDefaultValue(Set.empty)
+
+    // Only referenced by the macro's expansion
+    assertEquals(Set(DependencyByMacroExpansion), contextsByDependency("example.Referenced$"))
+    // Only referenced by an argument to the macro's implementation, which is quoted in the inline method's body
+    assertEquals(Set(DependencyByMacroExpansion), contextsByDependency("example.QuotedInBody$"))
+    // Written at the call site, so recorded as usual (in addition to being part of the expansion)
+    assertTrue(contextsByDependency("example.Arg$").contains(DependencyByMemberRef))
+    // Inlined from an inline method that isn't a macro
+    assertEquals(Set(DependencyByMemberRef), contextsByDependency("example.PlainReferenced$"))
   }
 
   private def extractClassDependenciesPublic: ExtractedClassDependencies = {
